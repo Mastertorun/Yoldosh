@@ -5,7 +5,7 @@ const SUPA_URL = 'https://furzmizxdxhdvapxhzje.supabase.co';
 const SUPA_KEY = 'sb_publishable_BXCIrfns7IRAqaV0-8B2rg_BXT_qav0'; // public key; data is protected by RLS
 const CENTER = [69.2797, 41.3111];
 const MAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
-const VERSION = 'pilot-0.3';
+const VERSION = 'pilot-0.4';
 
 const sb = window.supabase.createClient(SUPA_URL, SUPA_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
 
@@ -478,7 +478,7 @@ async function chooseRouteSheet() {
   });
 }
 
-let geoWatch = null, motionOn = false, lastBrake = 0, wakeLock = null;
+let geoWatch = null, motionOn = false, wakeLock = null, sendTimer = null;
 async function startTrip(route) {
   closeSheet();
   // iOS motion permission must be requested from the tap
@@ -487,39 +487,116 @@ async function startTrip(route) {
     const id = await rpc('start_trip', { p_route_id: route.id });
     S.trip = { id, route_id: route.id, ref: route.ref, to: route.to_name, started: Date.now(), points: 0, brakes: 0, marks: [], level: null, stroller: false };
     LS.set('trip', S.trip);
+    M.buf = []; LS.del('mbuf');
     tripScreen();
   } catch (e) { toast(t('st_error')); mainShell('map'); }
 }
 function saveTrip() { LS.set('trip', S.trip); }
+
+// ---- motion: gravity-aware horizontal acceleration, checked against GPS speed ----
+const M = { g: null, cur: null, lastBump: 0, buf: LS.get('mbuf', []), speeds: [], lastPos: null, coriders: 0 };
+const H_MIN = 2.0;      // m/s² horizontal, sustained → candidate event (server decides what is "harsh")
+const H_DUR = 400;      // ms
+const BUMP_MIN = 4.0;   // m/s² vertical
+const HANDLING_ROT = 150; // deg/s: phone itself is being moved
+const v3 = { dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], len: (a) => Math.hypot(a[0], a[1], a[2]) };
+function speedAt(t) { // GPS speed (m/s) closest to time t
+  let best = null;
+  for (const s of M.speeds) if (!best || Math.abs(s.t - t) < Math.abs(best.t - t)) best = s;
+  return best && Math.abs(best.t - t) < 6000 ? best.s : null;
+}
+function onMotion(e) {
+  if (!S.trip) return;
+  const ai = e.accelerationIncludingGravity; if (!ai || ai.x == null) return;
+  const raw = [ai.x, ai.y, ai.z];
+  M.g = M.g ? M.g.map((v, i) => v * 0.92 + raw[i] * 0.08) : raw.slice();
+  const gl = v3.len(M.g); if (gl < 5) return;
+  const gh = M.g.map(v => v / gl);
+  const a = e.acceleration;
+  const lin = a && a.x != null ? [a.x, a.y, a.z] : raw.map((v, i) => v - M.g[i]);
+  const vert = v3.dot(lin, gh);
+  const hor = lin.map((v, i) => v - vert * gh[i]);
+  const hm = v3.len(hor);
+  const r = e.rotationRate || {};
+  const rot = [r.beta || 0, r.gamma || 0, r.alpha || 0];
+  const handling = v3.len(rot) > HANDLING_ROT;
+  const yaw = v3.dot(rot, gh);
+  const now = Date.now();
+  if (handling) { M.cur = null; return; }
+  if (Math.abs(vert) >= BUMP_MIN && now - M.lastBump > 1500) { M.lastBump = now; pushEvent({ k: 'bump', m: +Math.abs(vert).toFixed(2), d: 0, t: now }); }
+  if (hm >= H_MIN) {
+    if (!M.cur) M.cur = { t0: now, peak: hm, yawSum: 0, n: 0 };
+    M.cur.peak = Math.max(M.cur.peak, hm); M.cur.yawSum += yaw; M.cur.n++;
+  } else if (M.cur) {
+    const c = M.cur; M.cur = null;
+    const dur = now - c.t0;
+    if (dur >= H_DUR && dur < 8000) setTimeout(() => classify(c, now, dur), 3000); // wait for the next GPS speed
+  }
+}
+function classify(c, tEnd, dur) {
+  const before = speedAt(c.t0 - 700), after = speedAt(tEnd + 700);
+  const yawAvg = c.n ? c.yawSum / c.n : 0;
+  let k = null;
+  if (before != null && after != null) {
+    const dv = after - before;
+    if (dv <= -0.8) k = 'brake'; else if (dv >= 0.8) k = 'accel'; else if (Math.abs(yawAvg) > 6) k = 'turn';
+  } else if (Math.abs(yawAvg) > 6) k = 'turn';
+  if (!k) return; // cannot tell what it was — better to drop than guess
+  pushEvent({ k, m: +c.peak.toFixed(2), d: dur, t: c.t0 });
+}
+function pushEvent(ev) {
+  if (!S.trip) return;
+  if (S.pos) { ev.lat = S.pos[1]; ev.lng = S.pos[0]; }
+  const sp = speedAt(ev.t); if (sp != null) ev.s = +sp.toFixed(1);
+  M.buf.push(ev); if (M.buf.length > 300) M.buf.shift();
+  LS.set('mbuf', M.buf);
+  if (ev.k !== 'bump' && ev.m >= 2.5) { S.trip.brakes++; saveTrip(); updateTripStatus(); }
+}
+async function sendEvents() {
+  if (!S.trip || !M.buf.length || !navigator.onLine) return;
+  const batch = M.buf.slice(0, 300);
+  try {
+    await rpc('add_motion_events', { p_trip: S.trip.id, p_client_now: Date.now(), p_events: batch });
+    M.buf = M.buf.slice(batch.length); LS.set('mbuf', M.buf);
+  } catch {}
+}
 function startSensors() {
   if (navigator.geolocation && geoWatch == null) {
     let last = 0;
     geoWatch = navigator.geolocation.watchPosition(async (p) => {
       if (!S.trip) return;
       const now = Date.now();
-      S.pos = [p.coords.longitude, p.coords.latitude];
+      const ll = [p.coords.longitude, p.coords.latitude];
+      let sp = p.coords.speed;
+      if ((sp == null || isNaN(sp)) && M.lastPos) {
+        const dt = (now - M.lastPos.t) / 1000;
+        if (dt > 0.5) { const dx = (ll[0] - M.lastPos.ll[0]) * 111320 * Math.cos(ll[1] * Math.PI / 180), dy = (ll[1] - M.lastPos.ll[1]) * 110540; sp = Math.hypot(dx, dy) / dt; }
+      }
+      M.lastPos = { t: now, ll };
+      if (sp != null && !isNaN(sp) && (!p.coords.accuracy || p.coords.accuracy < 60)) { M.speeds.push({ t: now, s: sp }); if (M.speeds.length > 60) M.speeds.shift(); }
+      S.pos = ll;
       if (now - last < 15000 || (p.coords.accuracy && p.coords.accuracy > 100)) return;
       last = now;
-      try { await rpc('add_trip_point', { p_trip: S.trip.id, p_lat: p.coords.latitude, p_lng: p.coords.longitude, p_speed: p.coords.speed }); S.trip.points++; saveTrip(); updateTripStatus(); } catch {}
-    }, () => { S.trip && ($('#gps') && ($('#gps').textContent = t('trip_gps_off'))); }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+      try {
+        const r = await rpc('add_trip_point', { p_trip: S.trip.id, p_lat: ll[1], p_lng: ll[0], p_speed: sp == null || isNaN(sp) ? null : sp });
+        S.trip.points++; if (r && r.group_size) M.coriders = Math.max(0, r.group_size - 1);
+        saveTrip(); updateTripStatus();
+      } catch {}
+    }, () => { S.trip && ($('#gps') && ($('#gps').textContent = t('trip_gps_off'))); }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
   }
-  if (!motionOn) {
-    motionOn = true;
-    window.addEventListener('devicemotion', (e) => {
-      if (!S.trip) return;
-      const a = e.acceleration; if (!a || a.x == null) return;
-      const m = Math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
-      if (m > 4.5 && Date.now() - lastBrake > 4000) { lastBrake = Date.now(); S.trip.brakes++; saveTrip(); updateTripStatus(); }
-    });
-  }
+  if (!motionOn) { motionOn = true; window.addEventListener('devicemotion', onMotion); }
+  if (!sendTimer) sendTimer = setInterval(sendEvents, 30000);
   try { navigator.wakeLock?.request('screen').then(w => wakeLock = w).catch(() => {}); } catch {}
 }
 function stopSensors() {
   if (geoWatch != null) { navigator.geolocation.clearWatch(geoWatch); geoWatch = null; }
+  if (sendTimer) { clearInterval(sendTimer); sendTimer = null; }
   try { wakeLock?.release(); } catch {} wakeLock = null;
+  M.cur = null; M.speeds = []; M.lastPos = null; M.coriders = 0;
 }
 function updateTripStatus() {
-  const g = $('#gps'); if (g) g.textContent = t('trip_gps_on', { n: S.trip.points }) + ' · ' + t('trip_brakes', { n: S.trip.brakes });
+  const g = $('#gps'); if (!g || !S.trip) return;
+  g.textContent = t('trip_gps_on', { n: S.trip.points }) + ' · ' + t('trip_brakes', { n: S.trip.brakes }) + (M.coriders ? ' · ' + t('trip_coriders', { n: M.coriders }) : '');
 }
 function tripScreen() {
   $('#fab')?.remove();
@@ -588,11 +665,12 @@ function sosSheet() {
 async function endTrip() {
   $('#end').disabled = true; $('#end').textContent = t('trip_confirming');
   await flushQueue();
+  await sendEvents();
   let res;
   try { res = await rpc('end_trip', { p_trip: S.trip.id, p_hard_brakes: S.trip.brakes }); }
   catch (e) { $('#end').disabled = false; $('#end').textContent = t('trip_end'); toast(t('st_error')); return; }
   stopSensors();
-  const tr = S.trip; S.trip = null; LS.del('trip');
+  const tr = S.trip; S.trip = null; LS.del('trip'); M.buf = []; LS.del('mbuf');
   postTrip(tr, res);
 }
 function postTrip(tr, res) {
@@ -603,11 +681,12 @@ function postTrip(tr, res) {
     <div class="card" style="background:${res.confirmed ? '#E6F4EC' : '#FFF4E5'}">
       <b>${res.confirmed ? '✅ ' + t('post_confirmed', { n: res.xp }) : 'ℹ️ ' + t('post_not_confirmed')}</b>
       ${res.new_cells ? `<div class="muted">🗺️ ${t('post_new_cells', { n: res.new_cells })}</div>` : ''}
+      ${res.co_riders ? `<div class="muted">👥 ${t('post_coriders', { n: res.co_riders })}</div>` : ''}
       ${badgeNames.map(b => `<div class="muted">${t('post_badge', { name: esc(b) })}</div>`).join('')}
       ${res.level_up ? `<div><b>⭐ ${t('post_level_up', { level: t('lvl_' + res.level_up) })}</b></div>` : ''}
     </div>
     <h1>${t('post_title')}</h1>
-    <div class="row">${routeChip(tr.ref)}<span class="muted">${t('post_smooth', { n: tr.brakes })}</span></div>
+    <div class="row">${routeChip(tr.ref)}<span class="muted">${res.events != null ? t('post_events', { n: res.events }) + (res.per10km != null ? ' · ' + t('post_per10', { n: res.per10km }) : '') + (res.co_riders ? ' · ' + t('post_events_conf', { n: res.confirmed_events || 0 }) : '') : t('post_smooth', { n: tr.brakes })}</span></div>
     <div class="card">${stars('driver')}${stars('bus')}${stars('route')}
       <div class="toggle"><span>🙏 ${t('post_thanks_driver')}</span><label class="switch"><input type="checkbox" id="thx"><span></span></label></div></div>
     <button class="btn" id="send">${t('post_send')}</button>
@@ -669,7 +748,18 @@ async function leagueTab(mode = 'activity') {
     <div class="tabs2"><button data-m="quality" class="${mode === 'quality' ? 'on' : ''}">${t('lg_quality')}</button><button data-m="activity" class="${mode === 'activity' ? 'on' : ''}">${t('lg_activity')}</button></div>
     <div class="muted">${mode === 'quality' ? t('lg_quality_note') : t('lg_activity_note')}</div><div class="card" id="lg">${t('st_loading')}</div>`;
   scr.querySelectorAll('[data-m]').forEach(b => b.onclick = () => leagueTab(b.dataset.m));
-  if (mode === 'quality') { $('#lg').innerHTML = `<p class="muted">${t('lg_not_ranked')}</p>`; return; }
+  if (mode === 'quality') {
+    try {
+      const rows = await rpc('league_quality');
+      const fmt = (v) => v == null ? '—' : Math.round(v);
+      let rank = 0;
+      $('#lg').innerHTML = `<p class="muted">${t('lg_not_ranked')}</p>` + rows.map(r => `<div class="lg-row ${r.route_ref === my ? 'me' : ''}">
+        <div class="lg-rank">${r.ranked ? ++rank : '·'}</div>${routeChip(r.route_ref, r.is_pilot)}
+        <div class="grow"><div class="muted" style="font-size:13px">${t('lg_parts', { r: fmt(r.ratings_part), s: fmt(r.smooth_part), c: fmt(r.crowd_part) })}</div><div class="muted" style="font-size:12px">${t('lg_ratings', { n: r.ratings_n })}</div></div>
+        <b style="${r.ranked ? '' : 'color:var(--muted)'}">${fmt(r.score)}</b></div>`).join('');
+    } catch { $('#lg').textContent = t('st_error'); }
+    return;
+  }
   try {
     const rows = await rpc('league_activity');
     const any = rows.some(r => r.score > 0);
