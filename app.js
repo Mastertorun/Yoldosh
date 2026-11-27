@@ -5,7 +5,7 @@ const SUPA_URL = 'https://furzmizxdxhdvapxhzje.supabase.co';
 const SUPA_KEY = 'sb_publishable_BXCIrfns7IRAqaV0-8B2rg_BXT_qav0'; // public key; data is protected by RLS
 const CENTER = [69.2797, 41.3111];
 const MAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
-const VERSION = 'pilot-0.4';
+const VERSION = 'pilot-0.5';
 
 const sb = window.supabase.createClient(SUPA_URL, SUPA_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
 
@@ -608,6 +608,7 @@ function tripScreen() {
     <div class="levels">${[1, 2, 3, 4].map(l => `<button class="level-btn ${tr.level === l ? 'sel' : ''}" data-l="${l}" style="color:${LEVEL_HEX[l]}">${duckSVG(l)}<span style="color:var(--ink)">${t('load_' + l)}</span></button>`).join('')}</div>
     <div class="card toggle"><span>👶 ${t('load_stroller')}</span><label class="switch"><input type="checkbox" id="stroller" ${tr.stroller ? 'checked' : ''}><span></span></label></div>
     <div class="grid2"><button class="btn secondary" id="prob">⚠️ ${t('trip_problem')}</button><button class="btn danger" id="sos">🆘 ${t('trip_emergency')}</button></div>
+    <div id="others"></div>
     <p class="muted" style="text-align:center">💺 ${t('trip_give_seat')}</p>
     <button class="btn" id="end">${t('trip_end')}</button>
   </div>`;
@@ -619,6 +620,30 @@ function tripScreen() {
   $('#prob').onclick = problemSheet;
   $('#sos').onclick = sosSheet;
   $('#end').onclick = endTrip;
+  loadOthers();
+  clearInterval(tripScreen._t); tripScreen._t = setInterval(() => { if (S.trip && $('#others')) loadOthers(); else clearInterval(tripScreen._t); }, 120000);
+}
+const catName = (c) => { const k = 'sig_cat_' + c; const v = t(k); return v === k ? c : v; };
+const fmtTime = (d) => new Date(d).toLocaleString(S.lang === 'en' ? 'en-GB' : S.lang === 'ru' ? 'ru-RU' : 'uz-UZ', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+async function loadOthers() {
+  const el = $('#others'); if (!el || !S.trip || !navigator.onLine) return;
+  let rows = [];
+  try { rows = await rpc('route_signals', { p_route_ref: S.trip.ref }); } catch { return; }
+  const list = rows.filter(r => !r.mine && (r.can_confirm || r.confirmed_by_me));
+  if (!list.length) { el.innerHTML = ''; return; }
+  el.innerHTML = `<div class="card"><b>${t('v_others_title')}</b><div class="muted">${t('sig_confirm_q')}</div>
+    ${list.map(r => `<div class="bus-row"><div class="grow"><b>${esc(catName(r.category))}</b>${r.severity === 'safety' ? ' ⚠️' : ''}
+      <div class="muted">${fmtTime(r.created_at)} · ${t('v_confirms', { n: r.confirms_n })}${r.same_bus ? ' · ' + t('v_same_bus') : ''}</div></div>
+      ${r.confirmed_by_me ? `<span class="pill">✓</span>` : `<button class="pill" style="background:#e8efe9;color:var(--green)" data-cf="${r.id}">${t('sig_confirm_yes')}</button>`}</div>`).join('')}</div>`;
+  el.querySelectorAll('[data-cf]').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const r = await rpc('confirm_signal', { p_signal: b.dataset.cf });
+      if (r.ok) toast(t('v_confirm_ok') + (r.xp ? ' · +' + r.xp : ''));
+      else toast(t('v_err_' + r.error) === 'v_err_' + r.error ? t('st_error') : t('v_err_' + r.error));
+    } catch { toast(t('st_error')); }
+    loadOthers();
+  });
 }
 async function markCrowd(level) {
   const tr = S.trip;
@@ -649,7 +674,7 @@ function problemSheet() {
       $('#send', sh).disabled = true;
       try {
         const r = await rpc('send_signal', { p_trip: S.trip?.id || null, p_category: sel, p_description: $('#desc', sh).value });
-        closeSheet(); toast(r.ok ? t('sig_sent') : t('sig_limit'), 3500);
+        closeSheet(); toast(r.ok ? t('sig_sent', { n: r.threshold || 5 }) : t('sig_limit'), 3500);
       } catch { $('#send', sh).disabled = false; toast(t('st_error')); }
     };
   });
@@ -770,13 +795,62 @@ async function leagueTab(mode = 'activity') {
 }
 
 // ---------- Voice ----------
-async function voiceTab() {
+const APPEAL_ST = { collecting: 'v_st_collecting', sent: 'v_st_sent', answered: 'v_st_answered', fixed: 'v_st_fixed' };
+async function voiceTab(filter = 'my') {
   const scr = $('#scr');
   S.summary = await rpc('my_summary').catch(() => S.summary);
+  const p = S.summary?.profile || {};
+  const my = p.my_route_ref;
+  const staff = ['admin', 'moderator'].includes(p.role);
   const sigs = S.summary?.signals || [];
-  scr.innerHTML = `<h1>${t('v_title')}</h1><h2>${t('v_my_signals')}</h2>
-    <div class="card">${sigs.length ? sigs.map(s => `<div class="bus-row">${s.route ? routeChip(s.route) : ''}<div class="grow"><b>${esc(t('sig_cat_' + s.category) === 'sig_cat_' + s.category ? s.category : t('sig_cat_' + s.category))}</b><div class="muted">${new Date(s.at).toLocaleString(S.lang === 'en' ? 'en-GB' : S.lang === 'ru' ? 'ru-RU' : 'uz-UZ', { dateStyle: 'short', timeStyle: 'short' })}</div></div><span class="pill">${t('v_st_' + s.status)}</span></div>`).join('') : `<p class="muted">${t('v_none')}</p>`}</div>
-    <div class="card muted">📣 ${t('v_appeals_soon')}</div>`;
+  scr.innerHTML = `<h1>${t('v_title')}</h1>
+    ${staff ? `<button class="btn secondary" id="adm">🗂 ${t('adm_title')}</button>` : ''}
+    <h2>${t('v_appeals')}</h2>
+    ${my ? `<div class="tabs2"><button data-f="my" class="${filter === 'my' ? 'on' : ''}">${t('v_filter_my', { r: esc(my) })}</button><button data-f="all" class="${filter === 'all' ? 'on' : ''}">${t('v_filter_all')}</button></div>` : ''}
+    <div class="card" id="apl">${t('st_loading')}</div>
+    <p class="muted">${t('v_how')}</p>
+    <h2>${t('v_my_signals')}</h2>
+    <div class="card">${sigs.length ? sigs.map(s => `<div class="bus-row">${s.route ? routeChip(s.route) : ''}<div class="grow"><b>${esc(catName(s.category))}</b><div class="muted">${fmtTime(s.at)}${s.confirms ? ' · ' + t('v_confirms', { n: s.confirms }) : ''}</div></div><span class="pill">${t('v_st_' + s.status)}</span></div>`).join('') : `<p class="muted">${t('v_none')}</p>`}</div>`;
+  scr.querySelectorAll('[data-f]').forEach(b => b.onclick = () => voiceTab(b.dataset.f));
+  if (staff) $('#adm').onclick = adminSheet;
+  try {
+    const rows = await rpc('appeals_public', { p_route_ref: filter === 'my' && my ? my : null });
+    $('#apl').innerHTML = rows.length ? rows.map(a => {
+      const pct = Math.min(100, Math.round(100 * a.confirmations / Math.max(1, a.threshold)));
+      const st = a.status === 'collecting' && a.ready ? t('v_st_ready') : t(APPEAL_ST[a.status] || 'v_st_collecting');
+      return `<div class="bus-row" style="align-items:flex-start">${routeChip(a.route_ref)}<div class="grow">
+        <b>${esc(catName(a.category))}</b>${a.severity === 'safety' ? ' ⚠️' : ''}
+        <div class="muted">${st}${a.status === 'collecting' ? ' · ' + t('v_progress', { n: a.confirmations, m: a.threshold }) : ''}</div>
+        ${a.status === 'collecting' ? `<div class="bar" style="margin:6px 0"><i style="width:${pct}%"></i></div>` : ''}
+        ${a.answer_text ? `<div class="card" style="margin:6px 0;background:#f4f8f6;font-size:14px">💬 ${esc(a.answer_text)}</div>` : ''}
+      </div></div>`;
+    }).join('') : `<p class="muted">${t('v_no_appeals')}</p>`;
+  } catch { $('#apl').textContent = t('st_error'); }
+}
+async function adminSheet() {
+  let rows = [];
+  try { rows = await rpc('admin_appeals'); } catch { toast(t('st_error')); return; }
+  openSheet(`<h2>${t('adm_title')}</h2><p class="muted">${t('adm_note')}</p>
+    ${rows.length ? rows.map((a, i) => `<div class="card">
+      <div class="row">${routeChip(a.route_ref)}<div class="grow"><b>${esc(catName(a.category))}</b>${a.severity === 'safety' ? ' ⚠️' : ''}
+      <div class="muted">${a.ready_at ? t('v_st_ready') : t('v_progress', { n: a.confirmations, m: a.threshold })} · ${t(APPEAL_ST[a.status] || "v_st_collecting")} · ${esc(a.operator || '')}</div></div></div>
+      ${a.ready_at || a.status !== 'collecting' ? `<textarea class="input" rows="6" readonly style="font-size:12px;margin-top:8px">${esc(a.body)}</textarea>
+      <div class="grid2" style="margin-top:8px"><button class="btn secondary" data-copy="${i}">${t('adm_copy')}</button>
+        ${a.status === 'collecting' ? `<button class="btn" data-st="sent" data-i="${i}">${t('adm_sent')}</button>` : ''}
+        ${a.status === 'sent' ? `<button class="btn" data-st="answered" data-i="${i}">${t('adm_answered')}</button>` : ''}
+        ${a.status === 'answered' ? `<button class="btn" data-st="fixed" data-i="${i}">${t('adm_fixed')}</button>` : ''}</div>
+      <button class="btn ghost" data-st="rejected" data-i="${i}">${t('adm_reject')}</button>` : ''}
+    </div>`).join('') : `<p class="muted">${t('v_no_appeals')}</p>`}
+    <button class="btn ghost" id="cl">${t('close')}</button>`, (sh) => {
+    $('#cl', sh).onclick = closeSheet;
+    sh.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => { try { await navigator.clipboard.writeText(rows[+b.dataset.copy].body); toast(t('adm_copied')); } catch { toast(t('st_error')); } });
+    sh.querySelectorAll('[data-st]').forEach(b => b.onclick = async () => {
+      const a = rows[+b.dataset.i]; let answer = null;
+      if (b.dataset.st === 'answered') { answer = prompt(t('adm_answer_ph')); if (answer == null) return; }
+      if (b.dataset.st === 'rejected' && !confirm(t('adm_reject') + '?')) return;
+      try { await rpc('admin_set_appeal', { p_appeal: a.id, p_status: b.dataset.st, p_answer: answer }); toast(t('st_saved')); closeSheet(); voiceTab(); } catch { toast(t('st_error')); }
+    });
+  });
 }
 
 // ---------- Profile ----------
