@@ -578,7 +578,7 @@ function startSensors() {
       if (now - last < 15000 || (p.coords.accuracy && p.coords.accuracy > 100)) return;
       last = now;
       try {
-        const r = await rpc('add_trip_point', { p_trip: S.trip.id, p_lat: ll[1], p_lng: ll[0], p_speed: sp == null || isNaN(sp) ? null : sp });
+        const r = await rpc('trip_point', { p_trip: S.trip.id, p_lat: ll[1], p_lng: ll[0], p_speed: sp == null || isNaN(sp) ? null : sp });
         S.trip.points++; if (r && r.group_size) M.coriders = Math.max(0, r.group_size - 1);
         saveTrip(); updateTripStatus();
       } catch {}
