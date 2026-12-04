@@ -5,7 +5,7 @@ const SUPA_URL = 'https://furzmizxdxhdvapxhzje.supabase.co';
 const SUPA_KEY = 'sb_publishable_BXCIrfns7IRAqaV0-8B2rg_BXT_qav0'; // public key; data is protected by RLS
 const CENTER = [69.2797, 41.3111];
 const MAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
-const VERSION = 'pilot-0.6';
+const VERSION = 'pilot-0.7';
 
 const sb = window.supabase.createClient(SUPA_URL, SUPA_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
 
@@ -466,10 +466,17 @@ async function chooseRouteSheet() {
     $('#sheet-backdrop').onclick = () => { closeSheet(); if (S.tab === 'map') mainShell('map'); };
     const list = await loadRoutesList();
     const show = (rows, el) => {
-      el.innerHTML = rows.length ? rows.map(r => `<button class="bus-row stop-btn" data-id="${r.id}">${routeChip(r.ref, r.is_pilot)}<div class="grow">${esc(r.from_name || '')} → <b>${esc(r.to_name || '')}</b></div></button>`).join('') : '<span class="muted">—</span>';
-      el.querySelectorAll('[data-id]').forEach(b => b.onclick = () => startTrip(rows.find(x => x.id == b.dataset.id)));
+      el.innerHTML = rows.length ? rows.map(r => `<button class="bus-row stop-btn" data-id="${r.id}">${routeChip(r.ref, r.is_pilot)}<div class="grow">${r.from_name || r.to_name ? `${esc(r.from_name || '')} → <b>${esc(r.to_name || '')}</b>` : ''}${r.has_line === false ? `<div class="muted">🗺 ${t('noline_tag')}</div>` : ''}</div></button>`).join('') : '<span class="muted">—</span>';
+      el.querySelectorAll('[data-id]').forEach(b => b.onclick = () => { const r = rows.find(x => x.id == b.dataset.id); r.has_line === false ? startTripRef(r.ref) : startTrip(r); });
     };
-    $('#rnum', sh).oninput = (e) => { const v = e.target.value.trim(); show(v ? list.filter(r => r.ref === v) : [], $('#rmatch', sh)); };
+    $('#rnum', sh).oninput = (e) => {
+      const v = e.target.value.trim().toUpperCase(); const el = $('#rmatch', sh);
+      const rows = v ? list.filter(r => r.ref.toUpperCase() === v) : [];
+      if (rows.length || !v) { show(rows, el); return; }
+      if (!/^[0-9]{1,3}[A-ZА-Я]?$/.test(v)) { el.innerHTML = '<span class="muted">—</span>'; return; }
+      el.innerHTML = `<div class="card" style="background:#FFF7DB">${t('noline_new', { r: esc(v) })}</div><button class="btn" id="newref">${t('noline_start', { r: esc(v) })}</button>`;
+      $('#newref', sh).onclick = () => startTripRef(v);
+    };
     const pos = await getPos(6000);
     if (pos) {
       S.pos = [pos.coords.longitude, pos.coords.latitude];
@@ -488,6 +495,18 @@ async function startTrip(route) {
     S.trip = { id, route_id: route.id, ref: route.ref, to: route.to_name, started: Date.now(), points: 0, brakes: 0, marks: [], level: null, stroller: false };
     LS.set('trip', S.trip);
     M.buf = []; LS.del('mbuf');
+    tripScreen();
+  } catch (e) { toast(t('st_error')); mainShell('map'); }
+}
+async function startTripRef(ref) {
+  closeSheet();
+  try { if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) await DeviceMotionEvent.requestPermission(); } catch {}
+  try {
+    const r = await rpc('start_trip_ref', { p_ref: ref });
+    if (!r.ok) { toast(r.error === 'limit' ? t('noline_limit') : t('st_error')); mainShell('map'); return; }
+    S.trip = { id: r.trip, route_id: r.route_id, ref, to: '', started: Date.now(), points: 0, brakes: 0, marks: [], level: null, stroller: false, noline: !r.has_line, traces: r.traces };
+    LS.set('trip', S.trip); M.buf = []; LS.del('mbuf');
+    S.routesList = null;
     tripScreen();
   } catch (e) { toast(t('st_error')); mainShell('map'); }
 }
@@ -616,8 +635,9 @@ function tripScreen() {
   if (S.map) { try { S.map.remove(); } catch {} S.map = null; }
   const tr = S.trip;
   app().innerHTML = `<div id="top"></div><div class="screen full">
-    <div class="trip-head row">${routeChip(tr.ref)}<div class="grow"><b>→ ${esc(tr.to || '')}</b><div style="opacity:.85;font-size:14px" id="gps">${t('trip_gps_search')}</div></div><b id="timer" style="font-variant-numeric:tabular-nums">00:00</b></div>
+    <div class="trip-head row">${routeChip(tr.ref)}<div class="grow"><b>${tr.to ? '→ ' + esc(tr.to) : (tr.noline ? '🗺 ' + t('noline_tag') : '')}</b><div style="opacity:.85;font-size:14px" id="gps">${t('trip_gps_search')}</div></div><b id="timer" style="font-variant-numeric:tabular-nums">00:00</b></div>
     <div id="gpshelp"></div>
+    ${tr.noline ? `<div class="card" style="background:#FFF7DB">🗺 ${t('noline_trip', { r: esc(tr.ref), n: tr.traces || 0 })}</div>` : ''}
     <h2>${t('trip_how_full')}</h2><div class="muted">${t('trip_points_hint')}</div>
     <div class="levels">${[1, 2, 3, 4].map(l => `<button class="level-btn ${tr.level === l ? 'sel' : ''}" data-l="${l}" style="color:${LEVEL_HEX[l]}">${duckSVG(l)}<span style="color:var(--ink)">${t('load_' + l)}</span></button>`).join('')}</div>
     <div class="card toggle"><span>👶 ${t('load_stroller')}</span><label class="switch"><input type="checkbox" id="stroller" ${tr.stroller ? 'checked' : ''}><span></span></label></div>
@@ -732,6 +752,7 @@ function postTrip(tr, res) {
       ${!res.confirmed && res.reason ? `<div class="muted">${t('why_' + res.reason, { m: res.minutes ?? 0, d: res.distance_m ?? 0 })}</div>` : ''}
       ${res.new_cells ? `<div class="muted">🗺️ ${t('post_new_cells', { n: res.new_cells })}</div>` : ''}
       ${res.co_riders ? `<div class="muted">👥 ${t('post_coriders', { n: res.co_riders })}</div>` : ''}
+      ${res.trace && res.trace.line_created ? `<div><b>🗺 ${t('noline_created', { r: esc(tr.ref) })}</b></div>` : res.trace && res.trace.saved ? `<div class="muted">🗺 ${t('noline_progress', { r: esc(tr.ref), n: res.trace.riders, m: res.trace.need })}</div>` : ''}
       ${badgeNames.map(b => `<div class="muted">${t('post_badge', { name: esc(b) })}</div>`).join('')}
       ${res.level_up ? `<div><b>⭐ ${t('post_level_up', { level: t('lvl_' + res.level_up) })}</b></div>` : ''}
     </div>
