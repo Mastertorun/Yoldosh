@@ -5,7 +5,7 @@ const SUPA_URL = 'https://furzmizxdxhdvapxhzje.supabase.co';
 const SUPA_KEY = 'sb_publishable_BXCIrfns7IRAqaV0-8B2rg_BXT_qav0'; // public key; data is protected by RLS
 const CENTER = [69.2797, 41.3111];
 const MAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
-const VERSION = 'pilot-0.5';
+const VERSION = 'pilot-0.6';
 
 const sb = window.supabase.createClient(SUPA_URL, SUPA_KEY, { auth: { persistSession: true, autoRefreshToken: true } });
 
@@ -572,17 +572,19 @@ function startSensors() {
         const dt = (now - M.lastPos.t) / 1000;
         if (dt > 0.5) { const dx = (ll[0] - M.lastPos.ll[0]) * 111320 * Math.cos(ll[1] * Math.PI / 180), dy = (ll[1] - M.lastPos.ll[1]) * 110540; sp = Math.hypot(dx, dy) / dt; }
       }
-      M.lastPos = { t: now, ll };
+      M.lastPos = { t: now, ll }; M.gps = 'ok'; M.acc = p.coords.accuracy || null; M.lastFix = now;
       if (sp != null && !isNaN(sp) && (!p.coords.accuracy || p.coords.accuracy < 60)) { M.speeds.push({ t: now, s: sp }); if (M.speeds.length > 60) M.speeds.shift(); }
       S.pos = ll;
-      if (now - last < 15000 || (p.coords.accuracy && p.coords.accuracy > 100)) return;
+      updateTripStatus();
+      if (now - last < 15000 || (p.coords.accuracy && p.coords.accuracy > 150)) return;
       last = now;
       try {
         const r = await rpc('trip_point', { p_trip: S.trip.id, p_lat: ll[1], p_lng: ll[0], p_speed: sp == null || isNaN(sp) ? null : sp });
         S.trip.points++; if (r && r.group_size) M.coriders = Math.max(0, r.group_size - 1);
         saveTrip(); updateTripStatus();
       } catch {}
-    }, () => { S.trip && ($('#gps') && ($('#gps').textContent = t('trip_gps_off'))); }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+    }, (err) => { M.gps = err && err.code === 1 ? 'denied' : 'error'; updateTripStatus(); }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+    if (!M.gps) M.gps = 'search';
   }
   if (!motionOn) { motionOn = true; window.addEventListener('devicemotion', onMotion); }
   if (!sendTimer) sendTimer = setInterval(sendEvents, 30000);
@@ -592,18 +594,30 @@ function stopSensors() {
   if (geoWatch != null) { navigator.geolocation.clearWatch(geoWatch); geoWatch = null; }
   if (sendTimer) { clearInterval(sendTimer); sendTimer = null; }
   try { wakeLock?.release(); } catch {} wakeLock = null;
-  M.cur = null; M.speeds = []; M.lastPos = null; M.coriders = 0;
+  M.cur = null; M.speeds = []; M.lastPos = null; M.coriders = 0; M.gps = null; M.acc = null;
+  clearInterval(M.clock); M.clock = null;
 }
 function updateTripStatus() {
   const g = $('#gps'); if (!g || !S.trip) return;
-  g.textContent = t('trip_gps_on', { n: S.trip.points }) + ' · ' + t('trip_brakes', { n: S.trip.brakes }) + (M.coriders ? ' · ' + t('trip_coriders', { n: M.coriders }) : '');
+  const stale = M.lastFix && Date.now() - M.lastFix > 45000;
+  let gps;
+  if (M.gps === 'denied') gps = '🚫 ' + t('trip_gps_denied');
+  else if (M.gps === 'error' || stale) gps = '📡 ' + t('trip_gps_weak');
+  else if (M.gps !== 'ok') gps = '📡 ' + t('trip_gps_search');
+  else if (M.acc && M.acc > 150) gps = '📡 ' + t('trip_gps_weak');
+  else gps = '📍 ' + t('trip_gps_on', { n: S.trip.points });
+  g.textContent = gps + ' · ' + t('trip_brakes', { n: S.trip.brakes }) + (M.coriders ? ' · ' + t('trip_coriders', { n: M.coriders }) : '');
+  const help = $('#gpshelp'); if (help) help.innerHTML = M.gps === 'denied' ? `<div class="card" style="background:#FFF1F0">${t('trip_gps_denied_help')}</div>` : '';
+  const tm = $('#timer');
+  if (tm) { const sec = Math.floor((Date.now() - S.trip.started) / 1000); tm.textContent = String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0'); }
 }
 function tripScreen() {
   $('#fab')?.remove();
   if (S.map) { try { S.map.remove(); } catch {} S.map = null; }
   const tr = S.trip;
   app().innerHTML = `<div id="top"></div><div class="screen full">
-    <div class="trip-head row">${routeChip(tr.ref)}<div class="grow"><b>→ ${esc(tr.to || '')}</b><div style="opacity:.85;font-size:14px" id="gps">${t('trip_gps_on', { n: tr.points })}</div></div></div>
+    <div class="trip-head row">${routeChip(tr.ref)}<div class="grow"><b>→ ${esc(tr.to || '')}</b><div style="opacity:.85;font-size:14px" id="gps">${t('trip_gps_search')}</div></div><b id="timer" style="font-variant-numeric:tabular-nums">00:00</b></div>
+    <div id="gpshelp"></div>
     <h2>${t('trip_how_full')}</h2><div class="muted">${t('trip_points_hint')}</div>
     <div class="levels">${[1, 2, 3, 4].map(l => `<button class="level-btn ${tr.level === l ? 'sel' : ''}" data-l="${l}" style="color:${LEVEL_HEX[l]}">${duckSVG(l)}<span style="color:var(--ink)">${t('load_' + l)}</span></button>`).join('')}</div>
     <div class="card toggle"><span>👶 ${t('load_stroller')}</span><label class="switch"><input type="checkbox" id="stroller" ${tr.stroller ? 'checked' : ''}><span></span></label></div>
@@ -615,11 +629,12 @@ function tripScreen() {
   refreshTopbar();
   updateTripStatus();
   startSensors();
+  clearInterval(M.clock); M.clock = setInterval(() => { if (S.trip) updateTripStatus(); }, 1000);
   $('#stroller').onchange = (e) => { tr.stroller = e.target.checked; saveTrip(); };
   app().querySelectorAll('[data-l]').forEach(b => b.onclick = () => markCrowd(+b.dataset.l));
   $('#prob').onclick = problemSheet;
   $('#sos').onclick = sosSheet;
-  $('#end').onclick = endTrip;
+  $('#end').onclick = () => endTrip();
   loadOthers();
   clearInterval(tripScreen._t); tripScreen._t = setInterval(() => { if (S.trip && $('#others')) loadOthers(); else clearInterval(tripScreen._t); }, 120000);
 }
@@ -687,7 +702,16 @@ function sosSheet() {
     $('#call', sh).onclick = () => { rpc('send_signal', { p_trip: S.trip?.id || null, p_category: 'emergency', p_description: 'SOS 112' }).catch(() => {}); };
   });
 }
-async function endTrip() {
+async function endTrip(force) {
+  const mins = (Date.now() - S.trip.started) / 60000;
+  if (force !== true && (mins < 3 || S.trip.points < 4)) {
+    openSheet(`<h2>${t('trip_early_title')}</h2><p>${t('trip_early_text')}</p>
+      <button class="btn" id="go-on">${t('trip_continue')}</button><p></p><button class="btn ghost" id="end-anyway">${t('trip_end_anyway')}</button>`, sh => {
+      $('#go-on', sh).onclick = closeSheet;
+      $('#end-anyway', sh).onclick = () => { closeSheet(); endTrip(true); };
+    });
+    return;
+  }
   $('#end').disabled = true; $('#end').textContent = t('trip_confirming');
   await flushQueue();
   await sendEvents();
@@ -704,7 +728,8 @@ function postTrip(tr, res) {
   const badgeNames = (res.badges || []).map(c => (BADGE_ICONS[c] || '🏅') + ' ' + c.replace('_', ' '));
   app().innerHTML = `<div class="screen full">
     <div class="card" style="background:${res.confirmed ? '#E6F4EC' : '#FFF4E5'}">
-      <b>${res.confirmed ? '✅ ' + t('post_confirmed', { n: res.xp }) : 'ℹ️ ' + t('post_not_confirmed')}</b>
+      <b>${res.confirmed ? '✅ ' + t('post_confirmed', { n: res.xp }) : 'ℹ️ ' + t('post_not_confirmed_short')}</b>
+      ${!res.confirmed && res.reason ? `<div class="muted">${t('why_' + res.reason, { m: res.minutes ?? 0, d: res.distance_m ?? 0 })}</div>` : ''}
       ${res.new_cells ? `<div class="muted">🗺️ ${t('post_new_cells', { n: res.new_cells })}</div>` : ''}
       ${res.co_riders ? `<div class="muted">👥 ${t('post_coriders', { n: res.co_riders })}</div>` : ''}
       ${badgeNames.map(b => `<div class="muted">${t('post_badge', { name: esc(b) })}</div>`).join('')}
@@ -715,11 +740,13 @@ function postTrip(tr, res) {
     <div class="card">${stars('driver')}${stars('bus')}${stars('route')}
       <div class="toggle"><span>🙏 ${t('post_thanks_driver')}</span><label class="switch"><input type="checkbox" id="thx"><span></span></label></div></div>
     <button class="btn" id="send">${t('post_send')}</button>
-    <button class="btn ghost" id="skip">${t('post_skip')}</button></div>`;
+    <button class="btn ghost" id="skip">${t('post_skip')}</button>
+    <button class="btn secondary" id="invite">🤝 ${t('invite')}</button></div>`;
   app().querySelectorAll('.stars').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => {
     sc[g.dataset.k] = +b.dataset.v; g.querySelectorAll('button').forEach(x => x.classList.toggle('on', +x.dataset.v <= sc[g.dataset.k]));
   }));
   $('#thx').onchange = (e) => thanks = e.target.checked;
+  $('#invite').onclick = () => invite(tr.ref);
   const done = async () => { S.summary = await rpc('my_summary').catch(() => S.summary); mainShell('map'); };
   $('#skip').onclick = done;
   $('#send').onclick = async () => {
@@ -727,6 +754,16 @@ function postTrip(tr, res) {
     try { const r = await rpc('rate_trip', { p_trip: tr.id, p_driver: sc.driver || null, p_bus: sc.bus || null, p_route: sc.route || null, p_thanks: thanks }); if (r.xp) toast('+' + r.xp); } catch {}
     done();
   };
+}
+
+async function invite(ref) {
+  const url = location.origin + location.pathname;
+  const text = t('invite_text', { r: ref || '' });
+  try {
+    if (tg && tg.openTelegramLink) { tg.openTelegramLink('https://t.me/share/url?url=' + encodeURIComponent(url) + '&text=' + encodeURIComponent(text)); return; }
+    if (navigator.share) { await navigator.share({ title: "Yoʻldosh", text, url }); return; }
+    await navigator.clipboard.writeText(text + ' ' + url); toast(t('adm_copied'));
+  } catch {}
 }
 
 // ---------- My map (fog of war) ----------
@@ -868,12 +905,14 @@ async function profileTab() {
     <h2>${t('p_settings')}</h2>
     <div class="card"><div>${t('p_language')}</div><div class="row" style="gap:8px;margin:8px 0">${[['uz', 'Oʻz'], ['ru', 'Ру'], ['en', 'En']].map(([k, n]) => `<button class="choice ${S.lang === k ? 'sel' : ''}" style="margin:0;text-align:center" data-l="${k}">${n}</button>`).join('')}</div>
       <div class="toggle"><span>${t('p_lite')}</span><label class="switch"><input type="checkbox" id="lite" ${S.lite ? 'checked' : ''}><span></span></label></div></div>
+    <button class="btn secondary" id="invite">🤝 ${t('invite')}</button><p></p>
     <button class="btn secondary" id="rules">${t('p_rules')}</button>
     <h2>${t('p_privacy')}</h2>
     <div class="card"><button class="btn secondary" id="export">${t('p_my_data')}</button><p></p><button class="btn ghost" id="delete" style="color:var(--l4)">${t('p_delete')}</button></div>
     <button class="btn ghost" id="logout">${t('p_logout')}</button>
     <p class="muted" style="text-align:center">Yoʻldosh ${VERSION}</p>`;
   scr.querySelectorAll('[data-l]').forEach(b => b.onclick = async () => { S.lang = b.dataset.l; LS.set('lang', S.lang); document.documentElement.lang = S.lang; try { await sb.from('profiles').update({ lang: S.lang }).eq('id', S.user.id); } catch {} mainShell('profile'); });
+  $('#invite').onclick = () => invite(p.my_route_ref);
   $('#lite').onchange = (e) => { S.lite = e.target.checked; LS.set('lite', S.lite); toast(t('st_saved')); };
   $('#rules').onclick = () => openSheet(`<h2>${t('p_rules')}</h2><p>${t('rules_text')}</p><button class="btn" id="cl">${t('close')}</button>`, sh => $('#cl', sh).onclick = closeSheet);
   $('#chroute').onclick = async () => {
